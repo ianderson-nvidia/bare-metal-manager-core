@@ -136,6 +136,7 @@ impl AgentNetworkPlan<'_> {
                 hbn_version: "2.3.0-doca2.9.0".to_string(),
                 device_names: HBNDeviceNames::hbn_23(),
                 is_dpu_os: true,
+                dns_poc_target: None,
             },
             self.supplemental_config.as_deref(),
             None,

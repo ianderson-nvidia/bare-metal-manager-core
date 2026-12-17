@@ -1,0 +1,17 @@
+# Set nico/vpc-dns-poc=<target> on one DPUCluster and exactly one of its Nodes.
+target: ""
+# Repository containing this chart, without the chart name or version.
+repoURL: ""
+
+images:
+  coredns: coredns/coredns:1.12.1@sha256:e8c262566636e6bc340ece6473b0eed193cad045384401529721ddbe6463d31c
+  nicInit: nicolaka/netshoot:v0.13@sha256:a20c2531bf35436ed3766cd6cfe89d352b050ccc4d7005ce6400adf97503da1b
+
+# DPF renders the workload using the same chart and supplies serviceDaemonSet.
+workload: false
+serviceDaemonSet:
+  nodeSelector: {}
+  labels: {}
+  annotations: {}
+  resources: {}
+  updateStrategy: {}

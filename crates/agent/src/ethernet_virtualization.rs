@@ -565,6 +565,8 @@ pub(super) struct NvuePlatform<F> {
     pub(super) hbn_version: String,
     pub(super) device_names: HBNDeviceNames,
     pub(super) is_dpu_os: bool,
+    // Local Kubernetes node name and operator-selected "<node>:<tenant L3 VNI>".
+    pub(super) dns_poc_target: Option<(String, String)>,
 }
 
 #[allow(deprecated)]
@@ -581,6 +583,7 @@ pub(super) fn render_nvue(
         hbn_version,
         device_names: hbn_device_names,
         is_dpu_os,
+        dns_poc_target,
     } = platform;
     let managed_host_config = nc
         .managed_host_config
@@ -920,8 +923,57 @@ pub(super) fn render_nvue(
         bgp_leaf_session_password: nc.bgp_leaf_session_password.clone(),
     };
 
-    // next_contents is a YAML-serialized NVUE config.
-    let next_contents = nvue::build(conf)?;
+    let mut next_contents = nvue::build(conf)?;
+    // The probe has no Core attachment. Use only an unbound slot on the selected DPU and VPC.
+    let dns_poc_vni = dns_poc_target.and_then(|(node, target)| {
+        let slot = nc.service_vpc_slot_inventory.as_ref()?.slots.first()?;
+        if is_dpu_os
+            || node.is_empty()
+            || vpc_virtualization_type != VpcVirtualizationType::Fnn
+            || nc.use_admin_network
+            || is_quarantined
+            || slot.hbn_interface_name != "iface_svc_0"
+            || nc.service_interfaces.iter().any(|i| i.slot_index == 0)
+        {
+            return None;
+        }
+        nc.tenant_interfaces
+            .iter()
+            .map(|interface| interface.vpc_vni)
+            .find(|vni| *vni != 0 && target == format!("{node}:{vni}"))
+    });
+    if let Some(vni) = dns_poc_vni {
+        let patch = serde_json::json!({
+            "interface": {"iface_svc_0": {
+                "type": "swp",
+                "ip": {"address": {"169.254.169.250/31": {}}, "vrf": format!("vpc_{vni}")}
+            }},
+            "router": {"policy": {
+                "prefix-list": {"DNS_POC_LOCAL": {"rule": {
+                    "10": {
+                        "action": "permit",
+                        "match": {"169.254.169.250/31": {"max-prefix-len": 32}}
+                    },
+                    "65535": {"action": "deny", "match": {"any": {}}}
+                }}},
+                "route-map": {
+                    "dpu_to_evpn": {"rule": {"7": {
+                        "action": {"deny": {}},
+                        "match": {
+                            "type": "ipv4", "evpn-route-type": "ip-prefix",
+                            "ip-prefix-list": "DNS_POC_LOCAL"
+                        }
+                    }}},
+                    "leak_to_underlay": {"rule": {"7": {
+                        "action": {"deny": {}},
+                        "match": {"type": "ipv4", "ip-prefix-list": "DNS_POC_LOCAL"}
+                    }}}
+                }
+            }}
+        });
+        next_contents =
+            crate::supplemental_config::merge_into_nvue_yaml(&next_contents, &patch.to_string())?;
+    }
 
     // Merging before the write/push keeps the supplemental content part of the
     // same atomic NVUE revision on both apply flavors. A blank file (empty or
@@ -976,6 +1028,9 @@ pub(super) async fn update_nvue(
             hbn_version,
             device_names: hbn_device_names,
             is_dpu_os: matches!(update_flavor, NvueUpdateFlavor::StartupFile { .. }),
+            dns_poc_target: std::env::var("NODE_NAME")
+                .ok()
+                .zip(std::env::var("NICO_VPC_DNS_POC_TARGET").ok()),
         },
         supplemental_config,
         fmds_ipv6_gateway,
@@ -5243,6 +5298,61 @@ esac
             )
         );
         assert!(!root.join("pending.yaml").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dns_poc_routes_only_the_selected_tenant_on_a_free_slot() -> eyre::Result<()> {
+        let mut config = netconf(VpcVirtualizationType::Fnn, 32, 24, false, None, true, false);
+        add_service_slot(&mut config, &[], None, None, false);
+        let render = |config: &rpc::ManagedHostNetworkConfigResponse, target: Option<&str>| {
+            render_nvue(
+                VpcVirtualizationType::Fnn,
+                config,
+                &test_service_addresses(),
+                NvuePlatform {
+                    hostname,
+                    hbn_version: "2.3.0".into(),
+                    device_names: HBNDeviceNames::hbn_23(),
+                    is_dpu_os: false,
+                    dns_poc_target: target.map(|t| ("dpu-a".into(), t.into())),
+                },
+                None,
+                None,
+            )
+        };
+        let target = Some("dpu-a:1025186");
+        let output = render(&config, target)?;
+        let set = serde_json::to_value(NvueConfigWithHeader::from_yaml(&output)?.config)?;
+        let port = &set["interface"]["iface_svc_0"];
+        assert_eq!(port["ip"]["vrf"], "vpc_1025186");
+        assert_eq!(
+            port["ip"]["address"],
+            serde_json::json!({"169.254.169.250/31": {}})
+        );
+        assert!(port.get("acl").is_none());
+        assert!(!output.contains("169.254.169.251"));
+        let policy = &set["router"]["policy"];
+        let prefix = &policy["prefix-list"]["DNS_POC_LOCAL"]["rule"]["10"];
+        assert_eq!(prefix["action"], "permit");
+        assert_eq!(prefix["match"]["169.254.169.250/31"]["max-prefix-len"], 32);
+        for map in ["dpu_to_evpn", "leak_to_underlay"] {
+            let rules = &policy["route-map"][map]["rule"];
+            assert!(rules["7"]["action"]["deny"].is_object());
+            assert_eq!(rules["7"]["match"]["ip-prefix-list"], "DNS_POC_LOCAL");
+            assert!(
+                rules["65535"]["action"].is_object(),
+                "lost existing {map} rules"
+            );
+        }
+        let baseline = render(&config, None)?;
+        for other in ["dpu-b:1025186", "dpu-a:7777", "dpu-a:bad"] {
+            assert_eq!(render(&config, Some(other))?, baseline);
+        }
+        config.service_vpc_slot_inventory = None;
+        assert_eq!(render(&config, target)?, baseline);
+        add_service_slot(&mut config, &["192.0.2.10/31"], None, None, false);
+        assert_eq!(render(&config, target)?, render(&config, None)?);
         Ok(())
     }
 

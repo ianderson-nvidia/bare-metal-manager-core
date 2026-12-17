@@ -1,0 +1,106 @@
+{{- if not .Values.workload }}
+{{- $target := required "set target to the unique nico/vpc-dns-poc label value" .Values.target }}
+{{- $selector := dict "matchLabels" (dict "nico/vpc-dns-poc" $target) }}
+{{- $name := .Release.Name }}
+{{- $nad := printf "%s-sf" $name }}
+apiVersion: svc.dpu.nvidia.com/v1alpha1
+kind: DPUServiceNAD
+metadata:
+  name: {{ $nad }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  dpuClusterSelector: {{ $selector | toJson }}
+  resourceType: sf
+  bridge: br-sfc
+  serviceMTU: 9000
+  ipam: false
+{{- range $port := list "service" "patch" }}
+---
+apiVersion: svc.dpu.nvidia.com/v1alpha1
+kind: DPUServiceInterface
+metadata:
+  name: {{ $name }}-{{ $port }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  dpuClusterSelector: {{ $selector | toJson }}
+  template:
+    metadata:
+      labels:
+        nico/vpc-dns-port: {{ $name }}-{{ $port }}
+    spec:
+      nodeSelector: {{ $selector | toJson }}
+      template:
+        metadata:
+          labels:
+            nico/vpc-dns-port: {{ $name }}-{{ $port }}
+        spec:
+          interfaceType: {{ $port }}
+          {{- if eq $port "service" }}
+          service:
+            serviceID: {{ $name }}
+            interfaceName: svc0
+            network: {{ $.Release.Namespace }}/{{ $nad }}
+          {{- else }}
+          patch:
+            peerBridge: br-svc-0
+          {{- end }}
+{{- end }}
+---
+apiVersion: svc.dpu.nvidia.com/v1alpha1
+kind: DPUServiceChain
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  dpuClusterSelector: {{ $selector | toJson }}
+  template:
+    spec:
+      nodeSelector: {{ $selector | toJson }}
+      template:
+        spec:
+          switches:
+            - serviceMTU: 9000
+              ports:
+                - serviceInterface:
+                    matchLabels:
+                      nico/vpc-dns-port: {{ $name }}-service
+                - serviceInterface:
+                    matchLabels:
+                      nico/vpc-dns-port: {{ $name }}-patch
+---
+apiVersion: svc.dpu.nvidia.com/v1alpha1
+kind: DPUService
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  deployInCluster: false
+  dpuClusterSelector: {{ $selector | toJson }}
+  security:
+    privileged: false
+  serviceID: {{ $name }}
+  interfaces:
+    - {{ $name }}-service
+  helmChart:
+    source:
+      repoURL: {{ required "set repoURL to the published chart repository" .Values.repoURL | quote }}
+      chart: {{ .Chart.Name }}
+      version: {{ .Chart.Version | quote }}
+      releaseName: {{ $name }}
+    values:
+      workload: true
+      images:
+        {{- toYaml .Values.images | nindent 8 }}
+  serviceDaemonSet:
+    nodeSelector:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: nico/vpc-dns-poc
+              operator: In
+              values: [{{ $target | quote }}]
+    annotations:
+      k8s.v1.cni.cncf.io/networks: >-
+        [{"name":"{{ $nad }}","namespace":"{{ .Release.Namespace }}","interface":"svc0"}]
+    resources:
+      nvidia.com/bf_sf: 1
+{{- end }}

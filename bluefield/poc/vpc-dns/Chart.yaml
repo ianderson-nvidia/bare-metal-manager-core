@@ -1,0 +1,5 @@
+apiVersion: v2
+name: vpc-dns-poc
+description: Dev-only IPv4 DNS connectivity check on one DPF service VPC slot
+type: application
+version: 0.1.0
